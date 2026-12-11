@@ -47,7 +47,7 @@ except ImportError:
 # ======================================================================
 # Metadaten & Konstanten
 # ======================================================================
-__version__ = "1.3.1"
+__version__ = "1.3.2"
 __author__ = "Claude Heinzmann"
 __license__ = "MIT"
 
@@ -752,6 +752,7 @@ def process_dmarc_reports():
             logger_script.debug("[IMAP] Bearbeite Message ID {!r} | From: {} | Subject: {}".format(num, from_hdr, subject))
 
             new_records = []
+            new_groups = []
             has_valid_xml = False
 
             for xml_text in _collect_xmls_from_message(msg):
@@ -763,6 +764,7 @@ def process_dmarc_reports():
                     logger_script.info("[DMARC] Report '{}' bereits verarbeitet, wird übersprungen.".format(make_report_key(records)))
                     continue
                 new_records.extend(records)
+                new_groups.append(records)
 
             if not has_valid_xml:
                 logger_script.warning("[DMARC] Keine gültigen DMARC Daten in Message ID {!r} gefunden.".format(num))
@@ -789,7 +791,8 @@ def process_dmarc_reports():
                 logger_script.error("[DMARC] Ausgabe für Message ID {!r} fehlgeschlagen, Mail bleibt ungelesen und wird beim nächsten Lauf erneut verarbeitet.".format(num))
                 continue
 
-            mark_reports_processed(new_records)
+            for report in new_groups:
+                mark_reports_processed(report)
 
             # Erst nach erfolgreicher Verarbeitung Mail verschieben oder als gelesen markieren
             if not DRY_RUN:
@@ -842,6 +845,7 @@ def process_file_mode(filename):
             sys.exit(1)
 
         new_records = []
+        new_groups = []
         has_valid_xml = False
 
         for xml in xml_list:
@@ -853,6 +857,7 @@ def process_file_mode(filename):
                 logger_script.info("[DMARC] Report '{}' aus {} bereits verarbeitet, übersprungen.".format(make_report_key(records), filename))
                 continue
             new_records.extend(records)
+            new_groups.append(records)
 
         if not has_valid_xml:
             logger_script.warning("[DMARC] Keine gültigen DMARC Daten in {} gefunden.".format(filename))
@@ -865,7 +870,8 @@ def process_file_mode(filename):
             logger_script.error("[DMARC] Ausgabe für {} fehlgeschlagen.".format(filename))
             return
 
-        mark_reports_processed(new_records)
+        for report in new_groups:
+            mark_reports_processed(report)
         logger_script.info("[DMARC] {} Datensätze aus {} verarbeitet.".format(len(new_records), filename))
 
     except Exception as e:
