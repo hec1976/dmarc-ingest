@@ -47,7 +47,7 @@ except ImportError:
 # ======================================================================
 # Metadaten & Konstanten
 # ======================================================================
-__version__ = "1.3.2"
+__version__ = "1.3.3"
 __author__ = "Claude Heinzmann"
 __license__ = "MIT"
 
@@ -753,6 +753,7 @@ def process_dmarc_reports():
 
             new_records = []
             new_groups = []
+            seen_keys = set()
             has_valid_xml = False
 
             for xml_text in _collect_xmls_from_message(msg):
@@ -760,9 +761,11 @@ def process_dmarc_reports():
                 if not records:
                     continue
                 has_valid_xml = True
-                if is_duplicate_report(records):
-                    logger_script.info("[DMARC] Report '{}' bereits verarbeitet, wird übersprungen.".format(make_report_key(records)))
+                key = make_report_key(records)
+                if key in seen_keys or is_duplicate_report(records):
+                    logger_script.info("[DMARC] Report '{}' bereits verarbeitet, wird übersprungen.".format(key))
                     continue
+                seen_keys.add(key)
                 new_records.extend(records)
                 new_groups.append(records)
 
@@ -846,6 +849,7 @@ def process_file_mode(filename):
 
         new_records = []
         new_groups = []
+        seen_keys = set()
         has_valid_xml = False
 
         for xml in xml_list:
@@ -853,9 +857,11 @@ def process_file_mode(filename):
             if not records:
                 continue
             has_valid_xml = True
-            if is_duplicate_report(records):
-                logger_script.info("[DMARC] Report '{}' aus {} bereits verarbeitet, übersprungen.".format(make_report_key(records), filename))
+            key = make_report_key(records)
+            if key in seen_keys or is_duplicate_report(records):
+                logger_script.info("[DMARC] Report '{}' aus {} bereits verarbeitet, übersprungen.".format(key, filename))
                 continue
+            seen_keys.add(key)
             new_records.extend(records)
             new_groups.append(records)
 

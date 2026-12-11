@@ -22,11 +22,34 @@ import tarfile
 import tempfile
 import time
 import unittest
-import zipfile
 import unittest.mock
+import zipfile
+from email.message import EmailMessage
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(REPO_DIR, "dmarc-ingest.py")
+
+MULTI_RECORD_TEMPLATE = """<feedback>
+<report_metadata><org_name>TestOrg</org_name><report_id>rid-multi</report_id>
+<date_range><begin>1700000000</begin><end>1700086400</end></date_range></report_metadata>
+<policy_published><domain>example.com</domain><p>reject</p></policy_published>
+<record><row><source_ip>192.0.2.1</source_ip><count>3</count>
+<policy_evaluated><disposition>none</disposition><dkim>pass</dkim><spf>pass</spf></policy_evaluated></row>
+<identifiers><header_from>example.com</header_from></identifiers>
+<auth_results><dkim><domain>example.com</domain><result>pass</result></dkim></auth_results></record>
+<record><row><source_ip>192.0.2.2</source_ip><count>7</count>
+<policy_evaluated><disposition>reject</disposition><dkim>fail</dkim><spf>fail</spf></policy_evaluated></row>
+<identifiers><header_from>example.com</header_from></identifiers>
+<auth_results><spf><domain>example.com</domain><result>fail</result></spf></auth_results></record>
+</feedback>
+"""
+
+EMPTY_REPORT_TEMPLATE = """<feedback>
+<report_metadata><org_name>TestOrg</org_name><report_id>rid-empty</report_id>
+<date_range><begin>1700000000</begin><end>1700086400</end></date_range></report_metadata>
+<policy_published><domain>example.com</domain><p>none</p></policy_published>
+</feedback>
+"""
 
 REPORT_TEMPLATE = """<feedback>
 <report_metadata><org_name>{org}</org_name><report_id>{rid}</report_id>
@@ -54,7 +77,7 @@ folder = INBOX
 enable = no
 
 [options]
-save_json = yes
+save_json = {save_json}
 xml_output_dir = {outdir}
 days_to_keep = {days_to_keep}
 processed_days_to_keep = {cache_days_to_keep}
@@ -82,6 +105,7 @@ def render_config(
     json_mode="ndjson",
     days_to_keep=30,
     cache_days_to_keep=30,
+    save_json=True,
 ):
     return CONFIG_TEMPLATE.format(
         outdir=outdir.replace("\\", "/"),
@@ -93,6 +117,7 @@ def render_config(
         json_mode=json_mode,
         days_to_keep=days_to_keep,
         cache_days_to_keep=cache_days_to_keep,
+        save_json="yes" if save_json else "no",
     )
 
 
@@ -386,8 +411,8 @@ class DmarcIngestFileModeTest(unittest.TestCase):
         self.assertEqual(rec["report_id"], "rid-1")
 
     def test_external_entity_is_not_resolved(self):
-        secret = os.path.join(self.tmp, "secret.txt")
-        with io.open(secret, "w", encoding="utf-8") as f:
+        local_file = os.path.join(self.tmp, "entity-target.txt")
+        with io.open(local_file, "w", encoding="utf-8") as f:
             f.write("GEHEIM-MARKER-4711")
         content = (
             '<?xml version="1.0"?>\n'
@@ -398,7 +423,7 @@ class DmarcIngestFileModeTest(unittest.TestCase):
             "<policy_published><domain>example.com</domain><p>none</p></policy_published>\n"
             "<record><row><source_ip>192.0.2.1</source_ip><count>1</count></row></record>\n"
             "</feedback>\n"
-        ).format(secret)
+        ).format(local_file)
         out = self.run_ingest(self.write_raw("xxe.xml", content))
         self.assertNotIn("GEHEIM-MARKER-4711", out)
         for name in self.daily_files():
@@ -452,6 +477,125 @@ class DmarcIngestFileModeTest(unittest.TestCase):
 
         self.run_ingest(report)
         self.assertEqual(len(self.daily_json()), 1)
+
+    def test_report_with_multiple_records_uses_one_dedup_key(self):
+        report = self.write_raw("multi-record.xml", MULTI_RECORD_TEMPLATE)
+        self.run_ingest(report)
+        records = self.daily_json()
+        self.assertEqual(len(records), 2)
+        self.assertEqual(sorted(r["ip"] for r in records), ["192.0.2.1", "192.0.2.2"])
+        self.assertEqual(sorted(r["count"] for r in records), ["3", "7"])
+        self.assertEqual(len(self.processed_keys()), 1)
+
+        self.assertIn("bereits verarbeitet", self.run_ingest(report))
+        self.assertEqual(len(self.daily_json()), 2)
+
+    def test_report_without_records_is_not_marked_processed(self):
+        report = self.write_raw("empty.xml", EMPTY_REPORT_TEMPLATE)
+        out = self.run_ingest(report)
+        self.assertIn("Keine g\u00fcltigen DMARC Daten", out)
+        self.assertEqual(self.daily_files(), [])
+        self.assertEqual(self.processed_keys(), {})
+
+    def test_bom_and_leading_whitespace_are_tolerated(self):
+        report = self.write_raw("bom.xml", "\ufeff \n\t " + build_report(rid="rid-bom"))
+        self.run_ingest(report)
+        self.assertEqual(self.daily_json()[0]["report_id"], "rid-bom")
+
+    def test_non_ascii_fields_are_preserved(self):
+        self.run_ingest(
+            self.write_report(
+                "umlaut.xml",
+                org="M\u00fcller AG",
+                rid="rid-umlaut",
+                domain="b\u00fccher.example",
+            )
+        )
+        self.assertEqual(self.daily_json()[0]["org"], "M\u00fcller AG")
+        with io.open(os.path.join(self.reports_dir, self.daily_files()[0]), "r", encoding="utf-8") as f:
+            self.assertIn("M\u00fcller AG", f.read())
+
+    def test_text_log_contains_record_fields(self):
+        self.write_config(write_text_log=True)
+        self.run_ingest(self.write_report("a.xml"))
+        with io.open(self.textlog, "r", encoding="utf-8") as f:
+            line = f.read().strip()
+        for fragment in [
+            "org=TestOrg",
+            "report_id=rid-1",
+            "domain=example.com",
+            "ip=192.0.2.1",
+            "count=3",
+            "dkim_domain=a.com",
+            "dkim_result=fail",
+            "spf_result=pass",
+        ]:
+            self.assertIn(fragment, line)
+
+    def test_json_disabled_still_writes_text_log_and_dedups(self):
+        self.write_config(write_text_log=True, save_json=False)
+        self.run_ingest(self.write_report("a.xml"))
+        self.assertEqual(self.daily_files(), [])
+        self.assertTrue(os.path.exists(self.textlog))
+        self.assertEqual(len(self.processed_keys()), 1)
+        self.assertIn("bereits verarbeitet", self.run_ingest(self.write_report("a.xml")))
+
+    def test_zip_member_paths_are_not_written_to_disk(self):
+        archive = self.make_zip("evil.zip", [("../../evil.xml", build_report(rid="rid-evil"))])
+        self.run_ingest(archive)
+        self.assertEqual(len(self.daily_json()), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "evil.xml")))
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(self.tmp), "evil.xml")))
+        self.assertEqual(len([f for f in os.listdir(self.reports_dir) if f.endswith("_all.json")]), 1)
+
+    def test_duplicate_report_in_same_run_is_processed_once(self):
+        archive = self.make_zip(
+            "dupes.zip",
+            [("a.xml", build_report()), ("b.xml", build_report())],
+        )
+        out = self.run_ingest(archive)
+        self.assertIn("bereits verarbeitet", out)
+        self.assertEqual(len(self.daily_json()), 1)
+        self.assertEqual(len(self.processed_keys()), 1)
+
+    def test_corrupt_daily_json_is_recreated_in_array_mode(self):
+        self.write_config(write_text_log=False, json_mode="array")
+        os.makedirs(self.reports_dir, exist_ok=True)
+        path = os.path.join(self.reports_dir, time.strftime("%Y%m%d") + "_all.json")
+        with io.open(path, "w", encoding="utf-8") as f:
+            f.write("{kaputt")
+
+        out = self.run_ingest(self.write_report("a.xml"))
+        self.assertIn("besch\u00e4digt", out)
+        self.assertEqual(len(self.daily_json_array()), 1)
+
+
+class FakeImap:
+    """Minimaler Ersatz fuer imaplib.IMAP4_SSL, zeichnet Aufrufe auf."""
+
+    def __init__(self, select_result="OK", create_result="OK", copy_result="OK", store_result="OK"):
+        self.select_result = select_result
+        self.create_result = create_result
+        self.copy_result = copy_result
+        self.store_result = store_result
+        self.calls = []
+
+    def select(self, folder):
+        self.calls.append(("select", folder))
+        result, self.select_result = self.select_result, "OK"
+        return (result, [b"1"])
+
+    def create(self, folder):
+        self.calls.append(("create", folder))
+        return (self.create_result, [b"OK"])
+
+    def copy(self, msg_id, folder):
+        self.calls.append(("copy", msg_id, folder))
+        return (self.copy_result, [b"OK"])
+
+    def store(self, msg_id, command, flags):
+        self.calls.append(("store", msg_id, command, flags))
+        return (self.store_result, [b"OK"])
 
 
 class DmarcIngestModuleTest(unittest.TestCase):
@@ -543,6 +687,111 @@ class DmarcIngestModuleTest(unittest.TestCase):
         self.assertNotEqual(module.make_report_key([base]), module.make_report_key([other_domain]))
         self.assertIsNone(module.make_report_key([]))
         self.assertIn("example.com", module.make_report_key([base]))
+
+    def test_move_message_marks_source_deleted_after_copy(self):
+        module = self.load_module()
+        mail = FakeImap()
+
+        self.assertTrue(module.move_message(mail, b"42", "INBOX/Processed"))
+        self.assertIn(("copy", "42", "INBOX/Processed"), mail.calls)
+        self.assertIn(("store", "42", "+FLAGS", "\\Deleted"), mail.calls)
+
+    def test_move_message_returns_false_when_copy_fails(self):
+        module = self.load_module()
+        mail = FakeImap(copy_result="NO")
+
+        self.assertFalse(module.move_message(mail, b"42", "INBOX/Processed"))
+        self.assertEqual([c for c in mail.calls if c[0] == "store"], [])
+
+    def test_move_message_without_target_folder_is_noop(self):
+        module = self.load_module()
+        mail = FakeImap()
+
+        self.assertFalse(module.move_message(mail, b"42", None))
+        self.assertEqual(mail.calls, [])
+
+    def test_safe_select_creates_missing_folder(self):
+        module = self.load_module()
+        mail = FakeImap(select_result="NO", create_result="OK")
+
+        module.safe_select(mail, "INBOX")
+        self.assertEqual([c[0] for c in mail.calls], ["select", "create", "select"])
+
+    def test_safe_select_raises_when_folder_cannot_be_created(self):
+        module = self.load_module()
+        mail = FakeImap(select_result="NO", create_result="NO")
+
+        with self.assertRaises(RuntimeError):
+            module.safe_select(mail, "INBOX")
+
+    def test_collect_xmls_from_message_handles_xml_and_zip_attachments(self):
+        module = self.load_module()
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as zf:
+            zf.writestr("inner.xml", build_report(rid="rid-zip-in-mail"))
+
+        msg = EmailMessage()
+        msg["Subject"] = "DMARC aggregate report"
+        msg.set_content("Report im Anhang")
+        msg.add_attachment(
+            build_report(rid="rid-mail").encode("utf-8"),
+            maintype="application",
+            subtype="xml",
+            filename="report.xml",
+        )
+        msg.add_attachment(
+            buffer.getvalue(),
+            maintype="application",
+            subtype="zip",
+            filename="report.zip",
+        )
+
+        xml_texts = module._collect_xmls_from_message(msg)
+        self.assertEqual(len(xml_texts), 2)
+        self.assertTrue(any("rid-mail" in x for x in xml_texts))
+        self.assertTrue(any("rid-zip-in-mail" in x for x in xml_texts))
+
+    def test_collect_xmls_from_message_detects_part_by_content_type(self):
+        module = self.load_module()
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as zf:
+            zf.writestr("inner.xml", build_report(rid="rid-no-filename"))
+
+        msg = EmailMessage()
+        msg.set_content("Report im Anhang")
+        msg.add_attachment(buffer.getvalue(), maintype="application", subtype="zip")
+
+        xml_texts = module._collect_xmls_from_message(msg)
+        self.assertEqual(len(xml_texts), 1)
+        self.assertIn("rid-no-filename", xml_texts[0])
+
+    def test_gzip_size_limit_rejects_oversized_payload(self):
+        module = self.load_module()
+        bomb = gzip.compress(b"\0" * (module.MAX_XML_SIZE + 1))
+        self.assertEqual(module.extract_xml_from_archive("bomb.xml.gz", bomb), [])
+
+        small = gzip.compress(build_report().encode("utf-8"))
+        self.assertEqual(len(module.extract_xml_from_archive("small.xml.gz", small)), 1)
+
+    def test_parse_dmarc_report_tolerates_missing_optional_elements(self):
+        module = self.load_module()
+        xml = (
+            "<feedback>"
+            "<report_metadata><report_id>rid-x</report_id></report_metadata>"
+            "<policy_published><domain>example.com</domain></policy_published>"
+            "<record><row><source_ip>192.0.2.9</source_ip></row></record>"
+            "</feedback>"
+        )
+        records = module.parse_dmarc_report(xml)
+
+        self.assertEqual(len(records), 1)
+        rec = records[0]
+        self.assertEqual(rec["org"], "")
+        self.assertEqual(rec["policy"], "")
+        self.assertEqual(rec["count"], "")
+        self.assertEqual(rec["dkim_auth"], [])
+        self.assertEqual(rec["spf_auth"], [])
+        self.assertEqual(rec["dkim_domain"], "")
 
 
 if __name__ == "__main__":
