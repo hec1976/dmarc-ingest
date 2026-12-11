@@ -29,8 +29,9 @@ xml_output_dir = /var/lib/dmarc-collector/reports
 ; Aufbewahrungsdauer für die JSON-Tagesdateien in xml_output_dir (in Tagen)
 days_to_keep = 30
 
-; CACHE: Wie lange merken wir uns die Report-IDs in der processed_db? (in Tagen)
-processed_days_to_keep = 3
+; CACHE: Wie lange merken wir uns die Report-IDs in der processed_db? (in Tagen,
+; ab Ingest-Zeitpunkt. Ein erneut zugestellter Report aktualisiert den Eintrag.)
+processed_days_to_keep = 30
 
 dry_run = no
 log_records = yes
