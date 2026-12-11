@@ -533,7 +533,9 @@ Weitere Details siehe `LICENSE`-Datei im Repository.
 - Duplikate **innerhalb eines Laufs** werden erkannt: enthält ein Archiv (oder eine Mail) denselben Report mehrfach, wird er nur einmal verarbeitet. Bisher landeten beide Kopien im JSON, weil der Dedup-Cache erst am Ende des Laufs aktualisiert wurde
 
 **Added**
-- 18 weitere Tests (44 insgesamt): Reports mit mehreren `<record>`-Blöcken, Reports ohne Records, BOM/Whitespace-Präfix, Non-ASCII-Felder, Text-Log-Inhalt, `save_json = no`, ZIP-Pfad-Traversal, Duplikate im selben Lauf, defekte Tages-JSON (Array-Modus), IMAP-Helfer (`move_message`, `safe_select`, `_collect_xmls_from_message`), GZIP-Größenlimit und fehlende optionale XML-Elemente
+- 37 weitere Tests (65 insgesamt, Zeilen-Coverage 66 % → 85 %): Reports mit mehreren `<record>`-Blöcken, Reports ohne Records, BOM/Whitespace-Präfix, Non-ASCII-Felder, Text-Log-Inhalt, `save_json = no`, ZIP-Pfad-Traversal, Duplikate im selben Lauf, defekte Tages-JSON (Array-Modus), GZIP-/ZIP-Größenlimit, fehlende optionale XML-Elemente
+- IMAP-Pfad erstmals getestet (Stub statt Server, kein Netzwerk nötig): `process_dmarc_reports` (Ausgabe + Archivieren, Duplikat, Mail ohne DMARC-Daten, Fallback auf `\Seen` bei fehlgeschlagenem COPY, Abbruch bei Fetch-Fehler, `dry_run` ohne Mailbox-Änderung), `connect_imap` (Login, fehlende Zugangsdaten, Login-Fehler), `move_message`, `safe_select`, `ensure_folder_exists`, `_collect_xmls_from_message` und `_decode_mime_header`
+- Config-Fehlerpfade (fehlende `config.ini`, fehlende `[options]`-Sektion, `--file` ohne `[imap]`), defekte `processed.json` sowie Logging-Setup (Datei-Log und Syslog-Handler)
 - Testvariable im XXE-Test neutral benannt (beseitigt CodeQL-False-Positive `py/clear-text-storage-sensitive-data`)
 
 ### [1.3.2] – 2026-12-11
