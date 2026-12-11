@@ -247,7 +247,7 @@ xml_output_dir = /var/lib/dmarc-ingest/reports
 days_to_keep = 30
 
 ; CACHE: Wie lange merken wir uns bereits verarbeitete Report-IDs? (in Tagen)
-processed_days_to_keep = 3
+processed_days_to_keep = 30
 
 ; Testmodus (yes = keine Änderungen am IMAP-Postfach, keine Datei-/Syslog-Ausgabe)
 dry_run = no
@@ -505,7 +505,7 @@ flowchart TD
 ## Leistung & Betriebshinweise
 
 - **Hohe Volumina (1.000+ Domains):** Unbedingt `json_mode = ndjson` verwenden. Dadurch werden neue Datensätze per Datei-Append geschrieben, ohne die bestehende Tagesdatei in den RAM laden zu müssen.
-- **Kleiner Deduplizierungs-Cache:** Über `processed_days_to_keep = 3` bleibt die `processed.json` dauerhaft schlank, während die eigentlichen JSON-Tagesreports über `days_to_keep = 30` unabhängig davon länger archiviert werden können.
+- **Kleiner Deduplizierungs-Cache:** Über `processed_days_to_keep = 30` bleibt die `processed.json` schlank, während die eigentlichen JSON-Tagesreports über `days_to_keep = 30` unabhängig davon länger archiviert werden können.
 - **Dedup nach Ingest-Zeitpunkt:** Der Cache merkt sich, *wann* ein Report eingeliefert wurde – nicht, wie alt der Report ist. Verspätet nachgelieferte Reports werden daher während der gesamten konfigurierten Cache-Dauer sicher als Duplikat erkannt. Liefern Provider bei dir regelmäßig Reports später als das Cache-Fenster nach, den Wert einfach erhöhen (z. B. 7–14 Tage).
 
 ---
@@ -526,6 +526,20 @@ Weitere Details siehe `LICENSE`-Datei im Repository.
 ---
 
 ## Changelog
+
+### [1.3.1] – 2026-12-11
+
+**Fixed**
+- Report-Keys werden erst nach erfolgreicher Ausgabe (JSON/Text-Log) im Dedup-Cache markiert. Schlägt das Schreiben fehl, bleibt die Mail ungelesen und wird beim nächsten Lauf erneut verarbeitet – keine Datenverluste mehr, die Mail wird dann auch nicht archiviert
+- Duplikat-Schlüssel enthält jetzt die Policy-Domain (`org|report_id|begin|end|domain`). Reporter, die dieselbe Report-ID über mehrere Domains wiederverwenden, verursachen keine verlorenen Reports mehr
+- Mails ohne gültige DMARC-Daten werden ins Archiv verschoben bzw. auf gelesen gesetzt, statt bei jedem Lauf erneut geladen zu werden
+- Alle `auth_results`-Einträge werden jetzt geparst: neue Felder `dkim_auth` und `spf_auth` (Liste) ergänzen die bisherigen Erst-Ergebnis-Felder
+
+**Improved**
+- Cache-Standard von 3 auf 30 Tage erhöht (`processed_days_to_keep`)
+
+**Added**
+- GitHub Actions CI mit funktionalen Tests im Datei-Modus (`tests/test_ingest.py`)
 
 ### [1.3.0] – 2026-10-17
 

@@ -47,7 +47,7 @@ except ImportError:
 # ======================================================================
 # Metadaten & Konstanten
 # ======================================================================
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 __author__ = "Claude Heinzmann"
 __license__ = "MIT"
 
@@ -123,7 +123,7 @@ SYSLOG_PROTO = config.get("syslog", "protocol", fallback="tcp").lower()
 SAVE_JSON = config.getboolean("options", "save_json", fallback=True)
 XML_OUTPUT_DIR = config.get("options", "xml_output_dir", fallback="/var/lib/dmarc-ingest/reports")
 DAYS_TO_KEEP = config.getint("options", "days_to_keep", fallback=30)
-CACHE_DAYS_TO_KEEP = config.getint("options", "processed_days_to_keep", fallback=3)
+CACHE_DAYS_TO_KEEP = config.getint("options", "processed_days_to_keep", fallback=30)
 DRY_RUN = config.getboolean("options", "dry_run", fallback=False)
 LOG_RECORDS = config.getboolean("options", "log_records", fallback=True)
 WRITE_TEXT_LOG = config.getboolean("options", "write_text_log", fallback=False)
@@ -259,8 +259,10 @@ def write_record_to_file(record):
         )
         with open(TEXT_LOG_PATH, "a", encoding="utf-8") as f:
             f.write(line + "\n")
+        return True
     except Exception as e:
         logger_script.error("[DMARC] Fehler beim Schreiben der Datei-Ausgabe: {}".format(e))
+        return False
 
 def move_message(mail, msg_id, target_folder):
     if not target_folder:
@@ -304,6 +306,14 @@ def parse_dmarc_report(xml_data):
         policy = _safe_text(root.findtext("policy_published/p"))
 
         for record in root.findall("record"):
+            dkim_auth = [
+                {"domain": _safe_text(e.findtext("domain")), "result": _safe_text(e.findtext("result"))}
+                for e in record.findall("auth_results/dkim")
+            ]
+            spf_auth = [
+                {"domain": _safe_text(e.findtext("domain")), "result": _safe_text(e.findtext("result"))}
+                for e in record.findall("auth_results/spf")
+            ]
             result = {
                 "org": org,
                 "report_id": report_id,
@@ -317,10 +327,12 @@ def parse_dmarc_report(xml_data):
                 "dkim": _safe_text(record.findtext("row/policy_evaluated/dkim")),
                 "spf": _safe_text(record.findtext("row/policy_evaluated/spf")),
                 "header_from": _safe_text(record.findtext("identifiers/header_from")),
-                "dkim_domain": _safe_text(record.findtext("auth_results/dkim/domain")),
-                "dkim_result": _safe_text(record.findtext("auth_results/dkim/result")),
-                "spf_domain": _safe_text(record.findtext("auth_results/spf/domain")),
-                "spf_result": _safe_text(record.findtext("auth_results/spf/result"))
+                "dkim_domain": dkim_auth[0]["domain"] if dkim_auth else "",
+                "dkim_result": dkim_auth[0]["result"] if dkim_auth else "",
+                "spf_domain": spf_auth[0]["domain"] if spf_auth else "",
+                "spf_result": spf_auth[0]["result"] if spf_auth else "",
+                "dkim_auth": dkim_auth,
+                "spf_auth": spf_auth
             }
             results.append(result)
         return results
@@ -435,14 +447,16 @@ def append_to_daily_json(records):
                 for rec in records:
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             logger_script.info("[DMARC] Tages JSON (NDJSON) aktualisiert: {} (+{} Records)".format(path, len(records)))
-            return
+            return True
 
         data = load_existing_json(path)
         data.extend(records)
         write_json(path, data)
         logger_script.info("[DMARC] Tages JSON aktualisiert: {} (+{} Records)".format(path, len(records)))
+        return True
     except Exception as e:
         logger_script.exception("[DMARC] Fehler beim Schreiben der JSON Datei: {}".format(e))
+        return False
 
 def cleanup_old_reports():
     try:
@@ -580,11 +594,12 @@ def make_report_key(records):
     if not records:
         return None
     r = records[0]
-    return "{}|{}|{}|{}".format(
+    return "{}|{}|{}|{}|{}".format(
         _safe_text(r.get("org")),
         _safe_text(r.get("report_id")),
         _safe_text(r.get("begin")),
         _safe_text(r.get("end")),
+        _safe_text(r.get("domain")),
     )
 
 def is_duplicate_report(records):
@@ -593,29 +608,42 @@ def is_duplicate_report(records):
     key = make_report_key(records)
     if not key:
         return False
-    if key in _processed_cache:
-        return True
-    
-    # Speichere die Ingest-Zeit, damit verzögerte Reports nicht sofort purgen
+    return key in _processed_cache
+
+def mark_reports_processed(records):
+    """
+    Trägt die Report-Keys erst nach erfolgreicher Ausgabe in den Cache ein.
+    Die Aufbewahrung läuft ab Ingest-Zeitpunkt; ein erneut zugestellter Report
+    aktualisiert den Zeitstempel und bleibt damit weiterhin als Duplikat erkannt.
+    """
+    if DRY_RUN or not records:
+        return
+    key = make_report_key(records)
+    if not key:
+        return
     _processed_cache[key] = int(time.time())
-    return False
 
 def emit_records(records):
     """
     Zentrale Ausgabefunktion für Syslog, Text-Log und Tages-JSON.
+    Gibt True zurück, wenn alle aktivierten, prüfbaren Ausgaben erfolgreich waren.
     """
     if not records or DRY_RUN:
-        return
+        return True
+
+    success = True
 
     if LOG_RECORDS:
         for r in records:
             if SYSLOG_ENABLED:
                 log_record_to_syslog(r)
-            if WRITE_TEXT_LOG:
-                write_record_to_file(r)
+            if WRITE_TEXT_LOG and not write_record_to_file(r):
+                success = False
 
-    if SAVE_JSON:
-        append_to_daily_json(records)
+    if SAVE_JSON and not append_to_daily_json(records):
+        success = False
+
+    return success
 
 
 # ======================================================================
@@ -738,9 +766,30 @@ def process_dmarc_reports():
 
             if not has_valid_xml:
                 logger_script.warning("[DMARC] Keine gültigen DMARC Daten in Message ID {!r} gefunden.".format(num))
+                if not DRY_RUN:
+                    if IMAP_ARCHIVE:
+                        moved = move_message(mail, num, IMAP_ARCHIVE)
+                        if not moved:
+                            mail.store(num, '+FLAGS', '\\Seen')
+                    else:
+                        mail.store(num, '+FLAGS', '\\Seen')
                 continue
 
-            emit_records(new_records)
+            if not new_records:
+                if not DRY_RUN:
+                    if IMAP_ARCHIVE:
+                        moved = move_message(mail, num, IMAP_ARCHIVE)
+                        if not moved:
+                            mail.store(num, '+FLAGS', '\\Seen')
+                    else:
+                        mail.store(num, '+FLAGS', '\\Seen')
+                continue
+
+            if not emit_records(new_records):
+                logger_script.error("[DMARC] Ausgabe für Message ID {!r} fehlgeschlagen, Mail bleibt ungelesen und wird beim nächsten Lauf erneut verarbeitet.".format(num))
+                continue
+
+            mark_reports_processed(new_records)
 
             # Erst nach erfolgreicher Verarbeitung Mail verschieben oder als gelesen markieren
             if not DRY_RUN:
@@ -812,7 +861,11 @@ def process_file_mode(filename):
         if not new_records:
             return
 
-        emit_records(new_records)
+        if not emit_records(new_records):
+            logger_script.error("[DMARC] Ausgabe für {} fehlgeschlagen.".format(filename))
+            return
+
+        mark_reports_processed(new_records)
         logger_script.info("[DMARC] {} Datensätze aus {} verarbeitet.".format(len(new_records), filename))
 
     except Exception as e:
