@@ -72,9 +72,13 @@ host = localhost
 user = dummy
 password = dummy
 folder = INBOX
+archive_folder = {archive_folder}
 
 [syslog]
-enable = no
+enable = {syslog_enable}
+host = {syslog_host}
+port = {syslog_port}
+protocol = {syslog_protocol}
 
 [options]
 save_json = {save_json}
@@ -91,7 +95,8 @@ lock_file = {lock_file}
 
 [logging]
 console = yes
-enable_file = no
+enable_file = {enable_file}
+file_path = {log_file}
 """
 
 
@@ -106,6 +111,13 @@ def render_config(
     days_to_keep=30,
     cache_days_to_keep=30,
     save_json=True,
+    archive_folder="",
+    syslog_enable=False,
+    syslog_host="127.0.0.1",
+    syslog_port=514,
+    syslog_protocol="udp",
+    enable_file=False,
+    log_file=None,
 ):
     return CONFIG_TEMPLATE.format(
         outdir=outdir.replace("\\", "/"),
@@ -118,6 +130,13 @@ def render_config(
         days_to_keep=days_to_keep,
         cache_days_to_keep=cache_days_to_keep,
         save_json="yes" if save_json else "no",
+        archive_folder=archive_folder,
+        syslog_enable="yes" if syslog_enable else "no",
+        syslog_host=syslog_host,
+        syslog_port=syslog_port,
+        syslog_protocol=syslog_protocol,
+        enable_file="yes" if enable_file else "no",
+        log_file=(log_file or os.path.join(os.path.dirname(textlog), "dmarc-ingest.log")).replace("\\", "/"),
     )
 
 
@@ -164,9 +183,9 @@ class DmarcIngestFileModeTest(unittest.TestCase):
             f.write(content)
         return path
 
-    def make_zip(self, name, members):
+    def make_zip(self, name, members, compression=zipfile.ZIP_STORED):
         path = os.path.join(self.tmp, name)
-        with zipfile.ZipFile(path, "w") as zf:
+        with zipfile.ZipFile(path, "w", compression=compression) as zf:
             for member_name, content in members:
                 zf.writestr(member_name, content)
         return path
@@ -569,25 +588,134 @@ class DmarcIngestFileModeTest(unittest.TestCase):
         self.assertIn("besch\u00e4digt", out)
         self.assertEqual(len(self.daily_json_array()), 1)
 
+    def test_missing_config_file_fails(self):
+        report = self.write_report("a.xml")
+        os.remove(os.path.join(self.script_dir, "config.ini"))
+        out = self.run_ingest_failure(report)
+        self.assertIn("Konnte Konfigurationsdatei nicht laden", out)
+
+    def test_missing_options_section_fails(self):
+        report = self.write_report("a.xml")
+        with io.open(os.path.join(self.script_dir, "config.ini"), "w", encoding="utf-8") as f:
+            f.write("[logging]\nconsole = yes\n")
+        out = self.run_ingest_failure(report)
+        self.assertIn("Fehlende Konfigurationssektion: [options]", out)
+
+    def test_file_logging_is_initialized(self):
+        log_path = os.path.join(self.tmp, "logs", "ingest.log")
+        self.write_config(write_text_log=False, enable_file=True, log_file=log_path)
+        self.run_ingest(self.write_report("a.xml"))
+        with io.open(log_path, "r", encoding="utf-8") as f:
+            self.assertIn("Konfiguration geladen", f.read())
+
+    def test_syslog_udp_setup_does_not_break_the_run(self):
+        self.write_config(write_text_log=False, syslog_enable=True, syslog_port=5514)
+        out = self.run_ingest(self.write_report("a.xml"))
+        self.assertIn("1 Datens\u00e4tze", out)
+        self.assertEqual(len(self.daily_json()), 1)
+
+    def test_config_without_imap_section_works_for_file_mode(self):
+        config = (
+            "[syslog]\nenable = no\n\n"
+            "[options]\nsave_json = yes\nxml_output_dir = {}\nprocessed_db = {}\nlock_file = {}\n"
+        ).format(
+            self.reports_dir.replace("\\", "/"),
+            self.db.replace("\\", "/"),
+            self.lock_file.replace("\\", "/"),
+        )
+        with io.open(os.path.join(self.script_dir, "config.ini"), "w", encoding="utf-8") as f:
+            f.write(config)
+
+        self.run_ingest(self.write_report("a.xml"))
+        self.assertEqual(len(self.daily_json()), 1)
+
+    def test_corrupt_processed_db_starts_with_empty_cache(self):
+        with io.open(self.db, "w", encoding="utf-8") as f:
+            f.write("{kaputt")
+
+        out = self.run_ingest(self.write_report("a.xml"))
+
+        self.assertIn("Konnte processed_db nicht laden", out)
+        self.assertEqual(len(self.daily_json()), 1)
+        self.assertEqual(len(self.processed_keys()), 1)
+
+    def test_oversized_zip_member_is_skipped(self):
+        oversize = "A" * (51 * 1024 * 1024)
+        archive = self.make_zip(
+            "big.zip",
+            [("big.xml", oversize), ("ok.xml", build_report(rid="rid-ok"))],
+            compression=zipfile.ZIP_DEFLATED,
+        )
+
+        out = self.run_ingest(archive)
+
+        self.assertIn("zu gro", out)
+        self.assertEqual(len(self.daily_json()), 1)
+        self.assertEqual(self.daily_json()[0]["report_id"], "rid-ok")
+
+
+def build_mime_message(report_xml=None, body="Report im Anhang", subject="DMARC aggregate report"):
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg.set_content(body)
+    if report_xml is not None:
+        msg.add_attachment(
+            report_xml.encode("utf-8"),
+            maintype="application",
+            subtype="xml",
+            filename="report.xml",
+        )
+    return msg.as_bytes()
+
 
 class FakeImap:
     """Minimaler Ersatz fuer imaplib.IMAP4_SSL, zeichnet Aufrufe auf."""
 
-    def __init__(self, select_result="OK", create_result="OK", copy_result="OK", store_result="OK"):
+    def __init__(
+        self,
+        messages=None,
+        select_result="OK",
+        create_result="OK",
+        copy_result="OK",
+        store_result="OK",
+        failing_folders=(),
+    ):
+        self.messages = dict(messages or {})
         self.select_result = select_result
         self.create_result = create_result
         self.copy_result = copy_result
         self.store_result = store_result
+        self.failing_folders = set(failing_folders)
+        self.created = set()
         self.calls = []
 
     def select(self, folder):
         self.calls.append(("select", folder))
+        if folder in self.failing_folders and folder not in self.created:
+            return ("NO", [b""])
         result, self.select_result = self.select_result, "OK"
         return (result, [b"1"])
 
     def create(self, folder):
         self.calls.append(("create", folder))
+        if self.create_result == "OK":
+            self.created.add(folder)
         return (self.create_result, [b"OK"])
+
+    def login(self, user, password):
+        self.calls.append(("login", user))
+        return ("OK", [b"OK"])
+
+    def search(self, charset, criteria):
+        self.calls.append(("search", charset, criteria))
+        return ("OK", [b" ".join(self.messages)])
+
+    def fetch(self, msg_id, spec):
+        self.calls.append(("fetch", msg_id, spec))
+        payload = self.messages.get(msg_id)
+        if payload is None:
+            return ("NO", [None])
+        return ("OK", [(b"1 (BODY[] {%d}" % len(payload), payload)])
 
     def copy(self, msg_id, folder):
         self.calls.append(("copy", msg_id, folder))
@@ -596,6 +724,17 @@ class FakeImap:
     def store(self, msg_id, command, flags):
         self.calls.append(("store", msg_id, command, flags))
         return (self.store_result, [b"OK"])
+
+    def expunge(self):
+        self.calls.append(("expunge",))
+        return ("OK", [b""])
+
+    def logout(self):
+        self.calls.append(("logout",))
+        return ("BYE", [b""])
+
+    def call_names(self):
+        return [c[0] for c in self.calls]
 
 
 class DmarcIngestModuleTest(unittest.TestCase):
@@ -612,11 +751,11 @@ class DmarcIngestModuleTest(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def load_module(self, **kwargs):
+        kwargs.setdefault("textlog", os.path.join(self.tmp, "data.log"))
         config = render_config(
             outdir=self.reports_dir,
             processed_db=self.db,
             lock_file=os.path.join(self.tmp, "unit.lock"),
-            textlog=os.path.join(self.tmp, "data.log"),
             **kwargs
         )
         with io.open(os.path.join(self.script_dir, "config.ini"), "w", encoding="utf-8") as f:
@@ -631,6 +770,17 @@ class DmarcIngestModuleTest(unittest.TestCase):
         for logger in (module.logger_script, module.logger_data):
             logger.handlers.clear()
         return module
+
+    def daily_files(self):
+        if not os.path.isdir(self.reports_dir):
+            return []
+        return [f for f in os.listdir(self.reports_dir) if f.endswith("_all.json")]
+
+    def daily_json(self):
+        files = self.daily_files()
+        self.assertEqual(len(files), 1)
+        with io.open(os.path.join(self.reports_dir, files[0]), "r", encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
 
     def write_report_file(self, name, mtime=None, content="{}"):
         path = os.path.join(self.reports_dir, name)
@@ -792,6 +942,157 @@ class DmarcIngestModuleTest(unittest.TestCase):
         self.assertEqual(rec["dkim_auth"], [])
         self.assertEqual(rec["spf_auth"], [])
         self.assertEqual(rec["dkim_domain"], "")
+
+    def test_decode_mime_header_decodes_encoded_words(self):
+        module = self.load_module()
+        self.assertEqual(module._decode_mime_header("=?utf-8?B?w5xiZXI=?="), "\u00dcber")
+        self.assertEqual(module._decode_mime_header(None), "")
+        self.assertEqual(module._decode_mime_header("plain subject"), "plain subject")
+
+    def test_connect_imap_logs_in_and_returns_client(self):
+        module = self.load_module()
+        mail = FakeImap()
+
+        with unittest.mock.patch.object(module.imaplib, "IMAP4_SSL", return_value=mail) as ctor:
+            self.assertIs(module.connect_imap(), mail)
+
+        ctor.assert_called_once_with("localhost")
+
+    def test_connect_imap_exits_without_credentials(self):
+        module = self.load_module()
+        module.IMAP_PASS = None
+
+        with self.assertRaises(SystemExit) as ctx:
+            module.connect_imap()
+
+        self.assertEqual(ctx.exception.code, 1)
+
+    def test_connect_imap_exits_when_login_fails(self):
+        module = self.load_module()
+
+        def broken_login(user, password):
+            raise OSError("login rejected")
+
+        mail = FakeImap()
+        mail.login = broken_login
+        with unittest.mock.patch.object(module.imaplib, "IMAP4_SSL", return_value=mail):
+            with self.assertRaises(SystemExit) as ctx:
+                module.connect_imap()
+
+        self.assertEqual(ctx.exception.code, 1)
+
+    def run_imap(self, mail, **kwargs):
+        module = self.load_module(**kwargs)
+        module.load_processed_cache()
+        with unittest.mock.patch.object(module, "connect_imap", return_value=mail):
+            module.process_dmarc_reports()
+        return module
+
+    def test_imap_run_emits_records_and_archives_mail(self):
+        mail = FakeImap(messages={b"1": build_mime_message(build_report())})
+        module = self.run_imap(mail, archive_folder="INBOX/Processed")
+
+        self.assertEqual(len(self.daily_json()), 1)
+        self.assertEqual(self.daily_json()[0]["domain"], "example.com")
+        self.assertIn(("copy", "1", "INBOX/Processed"), mail.calls)
+        self.assertIn(("store", "1", "+FLAGS", "\\Deleted"), mail.calls)
+        self.assertIn("expunge", mail.call_names())
+        self.assertIn("logout", mail.call_names())
+        self.assertEqual(len(module._processed_cache), 1)
+
+    def test_imap_duplicate_report_is_archived_without_new_output(self):
+        key = "TestOrg|rid-1|1700000000|1700086400|example.com"
+        with io.open(self.db, "w", encoding="utf-8") as f:
+            json.dump({key: int(time.time())}, f)
+        mail = FakeImap(messages={b"1": build_mime_message(build_report())})
+
+        self.run_imap(mail, archive_folder="INBOX/Processed")
+
+        self.assertEqual(self.daily_files(), [])
+        self.assertIn(("copy", "1", "INBOX/Processed"), mail.calls)
+
+    def test_imap_mail_without_dmarc_data_is_archived(self):
+        mail = FakeImap(messages={b"1": build_mime_message(None, body="Nur Text")})
+
+        self.run_imap(mail, archive_folder="INBOX/Processed")
+
+        self.assertEqual(self.daily_files(), [])
+        self.assertIn(("copy", "1", "INBOX/Processed"), mail.calls)
+
+    def test_imap_without_archive_folder_marks_mail_seen(self):
+        mail = FakeImap(messages={b"1": build_mime_message(build_report())})
+
+        self.run_imap(mail)
+
+        self.assertIn(("store", b"1", "+FLAGS", "\\Seen"), mail.calls)
+        self.assertNotIn("copy", mail.call_names())
+        self.assertEqual(len(self.daily_json()), 1)
+
+    def test_imap_output_failure_keeps_mail_unread(self):
+        blocked = os.path.join(self.tmp, "blocked")
+        os.makedirs(blocked)
+        os.chmod(blocked, 0o500)
+        mail = FakeImap(messages={b"1": build_mime_message(build_report())})
+        try:
+            self.run_imap(
+                mail,
+                write_text_log=True,
+                textlog=os.path.join(blocked, "data.log"),
+                archive_folder="INBOX/Processed",
+            )
+        finally:
+            os.chmod(blocked, 0o700)
+
+        self.assertNotIn("copy", mail.call_names())
+        self.assertEqual([c for c in mail.calls if c[0] == "store"], [])
+
+    def test_imap_dry_run_does_not_touch_the_mailbox(self):
+        mail = FakeImap(messages={b"1": build_mime_message(build_report())})
+
+        self.run_imap(mail, dry_run=True, archive_folder="INBOX/Processed")
+
+        self.assertNotIn("copy", mail.call_names())
+        self.assertEqual([c for c in mail.calls if c[0] == "store"], [])
+        self.assertEqual(self.daily_files(), [])
+
+    def test_imap_falls_back_to_seen_flag_when_archiving_fails(self):
+        mail = FakeImap(
+            messages={b"1": build_mime_message(build_report())},
+            copy_result="NO",
+        )
+
+        self.run_imap(mail, archive_folder="INBOX/Processed")
+
+        self.assertIn(("copy", "1", "INBOX/Processed"), mail.calls)
+        self.assertNotIn(("store", "1", "+FLAGS", "\\Deleted"), mail.calls)
+        self.assertIn(("store", b"1", "+FLAGS", "\\Seen"), mail.calls)
+
+    def test_imap_skips_mail_when_fetch_fails(self):
+        mail = FakeImap(messages={b"1": build_mime_message(build_report())})
+        mail.fetch = lambda msg_id, spec: ("NO", [None])
+
+        self.run_imap(mail, archive_folder="INBOX/Processed")
+
+        self.assertNotIn("copy", mail.call_names())
+        self.assertEqual([c for c in mail.calls if c[0] == "store"], [])
+        self.assertEqual(self.daily_files(), [])
+        self.assertIn("expunge", mail.call_names())
+
+    def test_imap_creates_missing_archive_folder(self):
+        mail = FakeImap(messages={}, failing_folders={"INBOX/Processed"})
+
+        self.run_imap(mail, archive_folder="INBOX/Processed")
+
+        self.assertIn(("create", "INBOX/Processed"), mail.calls)
+
+    def test_ensure_folder_exists_reselects_base_folder(self):
+        module = self.load_module()
+        mail = FakeImap(failing_folders={"INBOX/Processed"})
+
+        module.ensure_folder_exists(mail, "INBOX/Processed", "INBOX")
+
+        self.assertEqual([c[0] for c in mail.calls], ["select", "create", "select"])
+        self.assertEqual(mail.calls[-1], ("select", "INBOX"))
 
 
 if __name__ == "__main__":
