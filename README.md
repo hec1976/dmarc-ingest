@@ -527,6 +527,15 @@ Weitere Details siehe `LICENSE`-Datei im Repository.
 
 ## Changelog
 
+### [1.3.2] – 2026-12-11
+
+**Fixed**
+- Dedup-Cache speicherte bei mehreren Reports pro Lauf (z. B. mehrere XML-Anhänge in einem ZIP oder in einer Mail) nur den Key des ersten Reports. Die übrigen Reports wurden bei erneuter Zustellung nicht als Duplikat erkannt und landeten doppelt im SIEM – jetzt wird jeder Report einzeln markiert
+
+**Added**
+- Tests für Archiv-Formate (`.zip`, `.gz`, `.tar.gz`, `.tgz`), defekte Archive, `json_mode = array`, `dry_run`, ungültige und nicht-DMARC-XML, XML-Namensräume, XXE/Entity-Bomben, Migration alter `processed.json`-Listen, Lockfile-Kollision sowie Retention-Cleanup und Cache-Bereinigung (26 Tests)
+- CI prüft zusätzlich per Ruff-Lint (`E9`, `F`) und CLI-Smoke-Test (`--version`, `--help`); neue `requirements-dev.txt`
+
 ### [1.3.1] – 2026-12-11
 
 **Fixed**
