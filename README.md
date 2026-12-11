@@ -538,6 +538,9 @@ Weitere Details siehe `LICENSE`-Datei im Repository.
 **Improved**
 - Cache-Standard von 3 auf 30 Tage erhöht (`processed_days_to_keep`)
 
+**Added**
+- GitHub Actions CI mit funktionalen Tests im Datei-Modus (`tests/test_ingest.py`)
+
 ### [1.3.0] – 2026-10-17
 
 **Fixed**
