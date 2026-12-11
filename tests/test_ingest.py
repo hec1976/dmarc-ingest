@@ -386,8 +386,8 @@ class DmarcIngestFileModeTest(unittest.TestCase):
         self.assertEqual(rec["report_id"], "rid-1")
 
     def test_external_entity_is_not_resolved(self):
-        secret = os.path.join(self.tmp, "secret.txt")
-        with io.open(secret, "w", encoding="utf-8") as f:
+        local_file = os.path.join(self.tmp, "entity-target.txt")
+        with io.open(local_file, "w", encoding="utf-8") as f:
             f.write("GEHEIM-MARKER-4711")
         content = (
             '<?xml version="1.0"?>\n'
@@ -398,7 +398,7 @@ class DmarcIngestFileModeTest(unittest.TestCase):
             "<policy_published><domain>example.com</domain><p>none</p></policy_published>\n"
             "<record><row><source_ip>192.0.2.1</source_ip><count>1</count></row></record>\n"
             "</feedback>\n"
-        ).format(secret)
+        ).format(local_file)
         out = self.run_ingest(self.write_raw("xxe.xml", content))
         self.assertNotIn("GEHEIM-MARKER-4711", out)
         for name in self.daily_files():
